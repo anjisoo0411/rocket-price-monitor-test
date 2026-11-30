@@ -197,7 +197,7 @@ def migrate_product_columns():
             conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN price_basis VARCHAR(20) NOT NULL DEFAULT '판매가'")
 migrate_product_columns()
 
-app = FastAPI(title="Rocket Price Investigation", version="0.8.0")
+app = FastAPI(title="Rocket Price Investigation", version="0.8.1")
 app.mount("/static", StaticFiles(directory=str(BASE / "app" / "static")), name="static")
 
 def db():
@@ -236,7 +236,7 @@ def home(): return (BASE / "app" / "static" / "index.html").read_text(encoding="
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok", "version":"0.8.0", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
+    return {"status":"ok", "version":"0.8.1", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
 
 @app.get("/api/summary", dependencies=[Depends(auth)])
 def summary(s: Session=Depends(db)):
@@ -499,7 +499,7 @@ def _leading_identity_tokens(value):
     tokens = re.findall(r"[0-9a-z가-힣]+", text)
     color_tokens = set(colors.split("|"))
     tokens = [t for t in tokens if t not in color_tokens and not any(len(c) > 1 and t.endswith(c) for c in color_tokens)]
-    ignored = {"엑씨", "엑시", "excci", "휴대폰", "스마트폰", "케이스", "보호", "필름", "갤럭시", "맥세이프", "호환", "용", "용품", "세트", "세트형", "색상", "컬러", "9h", "mm", "cm", "camera", "lens", "glass", "카메라", "렌즈", "강화유리", "강화", "유리", "풀커버", "올인원", "초슬림", "슬림", "지문인식", "방지"}
+    ignored = {"엑씨", "엑시", "excci", "휴대폰", "스마트폰", "케이스", "보호", "필름", "갤럭시", "맥세이프", "호환", "용", "용품", "세트", "세트형", "색상", "컬러", "9h", "mm", "cm", "camera", "lens", "glass", "카메라", "렌즈", "강화유리", "강화", "유리", "풀커버", "올인원", "초슬림", "슬림", "지문인식", "지문방지", "방지", "무광", "완벽보호", "반투명", "초박형", "스킨", "생폰"}
     return [t for t in tokens if len(t) > 1 and t not in ignored][:6]
 
 def _package_quantity(value):
@@ -534,9 +534,15 @@ def _device_model_keys(value):
         if galaxy_context:
             for match in re.finditer(r"(?<![a-z0-9])a\s*(\d{2,3})(?!\d)", text):
                 keys.add(f"galaxy-a{match.group(1)}")
+            for match in re.finditer(r"(?<![a-z0-9])m\s*(\d{2,3})(?!\d)", text):
+                keys.add(f"galaxy-m{match.group(1)}")
+            for match in re.finditer(r"와이드\s*(\d{1,2})|wide\s*(\d{1,2})", text):
+                keys.add(f"galaxy-wide{match.group(1) or match.group(2)}")
     for match in re.finditer(r"(?<![a-z0-9])(?:z\s*)?(fold|폴드|flip|플립)\s*(\d{1,2})(?!\d)", text):
         family = "fold" if match.group(1) in {"fold", "폴드"} else "flip"
         keys.add(f"galaxy-z-{family}{match.group(2)}")
+    if re.search(r"(?:아이폰|iphone)\s*air", text):
+        keys.add("iphone-air")
     for match in re.finditer(r"(?:아이폰|iphone)\s*(\d{1,2})\s*(pro\s*max|프로\s*맥스|pro|프로|plus|플러스|mini|미니|air|에어)?", text):
         tier = re.sub(r"\s+", "", (match.group(2) or "").lower())
         tier = {"프로맥스":"promax", "프로":"pro", "플러스":"plus", "미니":"mini", "에어":"air"}.get(tier, tier)
@@ -547,6 +553,39 @@ def _device_model_keys(value):
             family = {"프로":"pro", "에어":"air", "미니":"mini"}.get(family, family)
             generation = match.group(2) or ""
             keys.add("ipad" + (f"-{family}" if family else "") + (f"-{generation}" if generation else ""))
+    return keys
+
+def _color_keys(value):
+    text=(value or "").lower()
+    aliases={
+        "black":("블랙","검정","검은색","black"),"white":("화이트","흰색","하얀색","white"),
+        "silver":("실버","silver"),"gray":("그레이","회색","gray","grey"),
+        "navy":("네이비","navy"),"blue":("블루","파랑","blue"),"pink":("핑크","분홍","pink"),
+        "green":("그린","초록","green"),"gold":("골드","금색","gold"),"purple":("퍼플","보라","purple"),
+        "red":("레드","빨강","red"),"yellow":("옐로우","노랑","yellow"),"beige":("베이지","beige"),
+        "brown":("브라운","갈색","brown"),"lavender":("라벤더","lavender"),"mint":("민트","mint"),
+        "clear":("투명","클리어","clear","transparent"),"aurora":("오로라","aurora"),
+        "cream":("크림","cream"),"titanium":("티타늄","titanium"),"bronze":("브론즈","bronze"),
+    }
+    found=set()
+    for key,words in aliases.items():
+        for word in words:
+            if re.fullmatch(r"[a-z]+",word):
+                if re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])",text): found.add(key); break
+            elif word in text: found.add(key); break
+    return found
+
+def _product_type_keys(value):
+    """Classify sellable form so cases, body films, screen films and lens protectors do not cross-match."""
+    text=(value or "").lower()
+    keys=set()
+    if re.search(r"케이스|(?<![a-z])case(?![a-z])",text): keys.add("case")
+    body_film=bool(re.search(r"후면|측면|테두리|생폰|바디\s*필름|스킨|외부\s*필름",text))
+    lens_protector=bool(re.search(r"(카메라|렌즈).{0,12}(보호|필름|강화유리|글라스|보호대)|(보호|필름|강화유리|글라스).{0,12}(카메라|렌즈)",text))
+    screen_film=bool(re.search(r"보호필름|강화유리|방탄필름|액정보호|화면보호|디스플레이",text))
+    if body_film: keys.add("body_film")
+    if lens_protector: keys.add("lens_protector")
+    if screen_film and not body_film and not lens_protector: keys.add("screen_film")
     return keys
 
 def _prepare_seller_offers(offer_rows):
@@ -561,6 +600,8 @@ def _prepare_seller_offers(offer_rows):
             "source": source,
             "quantity": _package_quantity(offer.product_name),
             "models": frozenset(_device_model_keys(offer.product_name)),
+            "colors": frozenset(_color_keys(offer.product_name)),
+            "types": frozenset(_product_type_keys(offer.product_name)),
             "leading": leading,
             "leading_set": frozenset(leading),
         }
@@ -574,61 +615,53 @@ def _prepare_seller_offers(offer_rows):
     return {"rows": rows, "by_identity_word": by_identity_word, "by_barcode": by_barcode}
 
 def _seller_offer_matches(offer_index, product: Optional[Product], crawl_name: str, coupang_price: int):
-    """Return different-priced own-store offers, ranking verified identifiers first."""
+    """Return candidates only when explicit device, color, package and sellable form agree."""
     if not offer_index or not offer_index["rows"]: return []
-    # The current crawl title describes the listing being compared; only fall back to
-    # the product master when the crawl title is absent.
-    target_name = crawl_name or (product.name if product else "")
-    target_quantity = _package_quantity(crawl_name) or _package_quantity(product.name if product else "")
-    target_models = _device_model_keys(crawl_name) or _device_model_keys(product.name if product else "")
-    target_leading = _leading_identity_tokens(target_name)
-    target_barcode = (product.barcode or "").strip() if product else ""
+    target_name=crawl_name or (product.name if product else "")
+    target_quantity=_package_quantity(target_name)
+    target_models=_device_model_keys(target_name)
+    target_colors=_color_keys(target_name)
+    target_types=_product_type_keys(target_name)
+    target_leading=_leading_identity_tokens(target_name)
+    target_barcode=(product.barcode or "").strip() if product else ""
     candidate_ids=set()
-    for word in set(target_leading):
-        candidate_ids.update(offer_index["by_identity_word"].get(word, ()))
-    if target_barcode:
-        candidate_ids.update(offer_index["by_barcode"].get(target_barcode, ()))
+    for word in set(target_leading): candidate_ids.update(offer_index["by_identity_word"].get(word,()))
+    if target_barcode: candidate_ids.update(offer_index["by_barcode"].get(target_barcode,()))
     scored=[]
     for candidate_id in candidate_ids:
         prepared=offer_index["rows"][candidate_id]
         offer=prepared["offer"]; source=prepared["source"]
-        if offer.price == coupang_price: continue
-        candidate_quantity = prepared["quantity"]
-        if target_quantity is not None and candidate_quantity is not None and target_quantity != candidate_quantity:
-            continue
-        candidate_models = prepared["models"]
-        # A title that explicitly names a different phone model is not a product match,
-        # even if its generic terms or barcode happen to overlap.
-        if target_models and candidate_models and not (target_models & candidate_models):
-            continue
-        candidate_leading = prepared["leading"]
-        leading_matches = [word for word in target_leading if word in prepared["leading_set"]]
-        if target_barcode and offer.barcode and target_barcode == offer.barcode:
+        if offer.price==coupang_price: continue
+        candidate_quantity=prepared["quantity"]
+        candidate_models=prepared["models"]
+        candidate_colors=prepared["colors"]
+        candidate_types=prepared["types"]
+        # If the Coupang title states these attributes, an absent or conflicting value is not safe to compare.
+        if target_models and not (target_models & candidate_models): continue
+        if target_colors and target_colors != candidate_colors: continue
+        if target_quantity is not None and target_quantity != candidate_quantity: continue
+        if target_types and target_types != candidate_types: continue
+        leading_matches=[word for word in target_leading if word in prepared["leading_set"]]
+        exact_barcode=bool(target_barcode and offer.barcode and target_barcode==offer.barcode)
+        confirmed_attributes=sum((bool(target_models),bool(target_colors),target_quantity is not None,bool(target_types)))
+        minimum_identity_words=1 if confirmed_attributes>=3 else 2
+        if not exact_barcode and (len(target_leading)<minimum_identity_words or len(prepared["leading"])<minimum_identity_words or len(leading_matches)<minimum_identity_words): continue
+        if exact_barcode:
             score=1.0; evidence="바코드 일치"
-            if len(leading_matches) < 2:
-                evidence += " · 상품명 앞부분 상이, 확인 필요"
         else:
-            # Do not let shared model, color, or generic trailing words make unrelated
-            # products look alike. At least two of the leading identity words must match.
-            if len(target_leading) < 2 or len(candidate_leading) < 2 or len(leading_matches) < 2:
-                continue
-            score=min(1.0, len(leading_matches)/min(6, len(target_leading), len(candidate_leading)))
+            score=min(1.0,len(leading_matches)/min(6,len(target_leading),len(prepared["leading"])))
             evidence=f"상품 정체성 단어 {len(leading_matches)}개 일치 ({', '.join(leading_matches[:4])})"
-        if target_quantity is not None and candidate_quantity == target_quantity:
-            quantity_unit = {"piece":"개","set":"세트","pack":"팩"}[target_quantity[1]]
-            evidence += f" · 구성 수량 {target_quantity[0]}{quantity_unit} 일치"
-        if target_models and candidate_models and target_models & candidate_models:
-            evidence += " · 기종 일치"
-        elif target_models and not candidate_models:
-            evidence += " · 후보 기종명 미표기, 확인 필요"
+        if target_models: evidence += " · 기종 일치"
+        if target_colors: evidence += " · 색상 일치"
+        if target_quantity is not None: evidence += " · 구성 수량·단위 일치"
+        if target_types: evidence += " · 상품 종류 일치"
         candidate_url=offer.url
         if not candidate_url and ("스마트스토어" in source.lower() or "smartstore" in source.lower()):
             product_number=(offer.smartstore_product_id or "").strip()
-            if re.fullmatch(r"\d{6,20}",product_number):
-                candidate_url=f"https://smartstore.naver.com/excci/products/{product_number}"
+            if re.fullmatch(r"\d{6,20}",product_number): candidate_url=f"https://smartstore.naver.com/excci/products/{product_number}"
         scored.append({"source":source,"product_name":offer.product_name,"price":offer.price,"price_basis":offer.price_basis or "판매가","price_delta":offer.price-coupang_price,
-                       "seller":offer.seller or source,"url":candidate_url,"seller_code":offer.seller_code,"barcode":offer.barcode,
-                       "match_score":round(score,3),"leading_match_count":len(leading_matches),"match_evidence":evidence,"is_same_price":False})
+          "seller":offer.seller or source,"url":candidate_url,"seller_code":offer.seller_code,"barcode":offer.barcode,"match_score":round(score,3),
+          "leading_match_count":len(leading_matches),"match_evidence":evidence,"is_same_price":False})
     by_source={}
     for row in sorted(scored,key=lambda x:(x["match_score"],abs(x["price_delta"])),reverse=True):
         by_source.setdefault(row["source"],[])
