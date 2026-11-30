@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from pathlib import Path
-import csv, io, os, secrets, urllib.parse, json, re, logging
+import csv, io, os, secrets, urllib.parse, json, re, logging, time
 from itertools import chain, islice
 from typing import Optional
 
@@ -25,6 +25,12 @@ class Settings(BaseSettings):
 
 settings = Settings()
 logger = logging.getLogger("rocket_price_monitor")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    log_handler = logging.StreamHandler()
+    log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(log_handler)
+logger.propagate = False
 if settings.database_url.startswith("postgres://"):
     settings.database_url = settings.database_url.replace("postgres://", "postgresql+psycopg://", 1)
 elif settings.database_url.startswith("postgresql://"):
@@ -191,7 +197,7 @@ def migrate_product_columns():
             conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN price_basis VARCHAR(20) NOT NULL DEFAULT '판매가'")
 migrate_product_columns()
 
-app = FastAPI(title="Rocket Price Investigation", version="0.7.8")
+app = FastAPI(title="Rocket Price Investigation", version="0.7.9")
 app.mount("/static", StaticFiles(directory=str(BASE / "app" / "static")), name="static")
 
 def db():
@@ -230,7 +236,7 @@ def home(): return (BASE / "app" / "static" / "index.html").read_text(encoding="
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok", "version":"0.7.8", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
+    return {"status":"ok", "version":"0.7.9", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
 
 @app.get("/api/summary", dependencies=[Depends(auth)])
 def summary(s: Session=Depends(db)):
@@ -473,8 +479,10 @@ def _read_seller_export(filename: str, raw: bytes):
     return list(_iter_seller_export(filename, raw))
 
 def _leading_identity_tokens(value):
-    """Extract the first product-descriptor words after removing model, pack, and color tails."""
+    """Extract distinguishing product words, excluding common type/model/color/pack terms."""
     text = (value or "").lower()
+    text = re.sub(r"(?:빛|빗)번짐\s*방지|빗변짐\s*방지", " 빛번짐방지 ", text)
+    text = re.sub(r"메탈\s*링", " 메탈링 ", text)
     model_patterns = (
         r"(?:갤럭시|galaxy|samsung|삼성)?\s*(?:z\s*)?(?:fold|폴드|flip|플립)\s*\d{1,2}(?:\s*(?:ultra|울트라|plus|플러스))?",
         r"(?:갤럭시|galaxy|samsung|삼성)\s*(?:s|a)\s*\d{1,3}\s*(?:ultra|울트라|plus|플러스|fe|edge|엣지)?",
@@ -484,11 +492,14 @@ def _leading_identity_tokens(value):
     )
     for pattern in model_patterns:
         text = re.sub(pattern, " ", text)
+    text = re.sub(r"\d+(?:\.\d+)?\s*(?:mm|cm|inch|인치)", " ", text)
     text = re.sub(r"(?<!\d)\d[\d,]*\s*(?:개입|세트|팩|매|장|개|입|pcs?|sets?|packs?)(?![a-z0-9])", " ", text)
-    colors = r"블랙|화이트|퍼플|실버|그레이|그레이|그린|핑크|블루|네이비|골드|투명|클리어|레드|옐로우|베이지|브라운|라벤더|민트|보라|검정|흰색|검은색|black|white|purple|silver|gray|grey|green|pink|blue|navy|gold|clear|red|yellow|beige|brown|lavender|mint"
+    colors = r"블랙|화이트|퍼플|실버|그레이|그린|핑크|블루|네이비|골드|투명|클리어|레드|옐로우|베이지|브라운|라벤더|민트|보라|검정|흰색|검은색|오로라|크림|차콜|브론즈|티타늄|내추럴|스타라이트|미드나잇|스카이블루|black|white|purple|silver|gray|grey|green|pink|blue|navy|gold|clear|red|yellow|beige|brown|lavender|mint"
     text = re.sub(rf"(?<![가-힣a-z])(?:{colors})(?![가-힣a-z])", " ", text)
     tokens = re.findall(r"[0-9a-z가-힣]+", text)
-    ignored = {"엑씨", "엑시", "excci", "휴대폰", "스마트폰", "케이스", "보호", "필름", "갤럭시", "맥세이프", "호환", "용", "용품", "세트", "세트형", "색상", "컬러", "9h"}
+    color_tokens = set(colors.split("|"))
+    tokens = [t for t in tokens if t not in color_tokens and not any(len(c) > 1 and t.endswith(c) for c in color_tokens)]
+    ignored = {"엑씨", "엑시", "excci", "휴대폰", "스마트폰", "케이스", "보호", "필름", "갤럭시", "맥세이프", "호환", "용", "용품", "세트", "세트형", "색상", "컬러", "9h", "mm", "cm", "camera", "lens", "glass", "카메라", "렌즈", "강화유리", "강화", "유리", "풀커버", "올인원", "초슬림", "슬림", "지문인식", "방지"}
     return [t for t in tokens if len(t) > 1 and t not in ignored][:6]
 
 def _package_quantity(value):
@@ -571,7 +582,7 @@ def _seller_offer_matches(offers, product: Optional[Product], crawl_name: str, c
             if len(target_leading) < 2 or len(candidate_leading) < 2 or len(leading_matches) < 2:
                 continue
             score=min(1.0, len(leading_matches)/min(6, len(target_leading), len(candidate_leading)))
-            evidence=f"상품명 앞부분 핵심어 {len(leading_matches)}개 일치 ({', '.join(leading_matches[:4])})"
+            evidence=f"상품 정체성 단어 {len(leading_matches)}개 일치 ({', '.join(leading_matches[:4])})"
         if target_quantity is not None and candidate_quantity == target_quantity:
             quantity_unit = {"piece":"개","set":"세트","pack":"팩"}[target_quantity[1]]
             evidence += f" · 구성 수량 {target_quantity[0]}{quantity_unit} 일치"
@@ -596,6 +607,8 @@ def _seller_offer_matches(offers, product: Optional[Product], crawl_name: str, c
 def _run_seller_import(job_id: int, source: str, filename: str, raw: bytes):
     """Parse and insert rows in bounded chunks outside the browser request lifetime."""
     s = SessionLocal(); batch = None
+    import_started = time.perf_counter()
+    chunk_started = import_started
     try:
         logger.info("seller_import_started job_id=%s source=%s filename=%s bytes=%s",job_id,source,filename,len(raw))
         job = s.get(SellerImportJob, job_id)
@@ -607,12 +620,19 @@ def _run_seller_import(job_id: int, source: str, filename: str, raw: bytes):
         for row in _iter_seller_export(filename, raw):
             chunk.append(dict(batch_id=batch.id, **row))
             if len(chunk) >= 500:
+                row_count = len(chunk)
+                parse_seconds = time.perf_counter() - chunk_started
+                insert_started = time.perf_counter()
                 s.execute(insert(SellerOffer), chunk)
-                processed += len(chunk); chunk=[]
+                insert_seconds = time.perf_counter() - insert_started
+                processed += row_count; chunk=[]
                 batch.row_count=processed
                 job=s.get(SellerImportJob,job_id); job.processed=processed; job.updated_at=datetime.now(timezone.utc)
+                commit_started = time.perf_counter()
                 s.commit()
-                logger.info("seller_import_progress job_id=%s processed=%s",job_id,processed)
+                commit_seconds = time.perf_counter() - commit_started
+                logger.info("seller_import_progress job_id=%s processed=%s chunk_rows=%s parse_seconds=%.3f insert_seconds=%.3f commit_seconds=%.3f elapsed_seconds=%.3f",job_id,processed,row_count,parse_seconds,insert_seconds,commit_seconds,time.perf_counter()-import_started)
+                chunk_started = time.perf_counter()
         if chunk:
             s.execute(insert(SellerOffer), chunk)
             processed += len(chunk)
@@ -621,7 +641,7 @@ def _run_seller_import(job_id: int, source: str, filename: str, raw: bytes):
         batch.row_count=processed; batch.status="completed"
         job=s.get(SellerImportJob,job_id); job.processed=processed; job.status="completed"; job.updated_at=datetime.now(timezone.utc)
         s.commit()
-        logger.info("seller_import_completed job_id=%s rows=%s",job_id,processed)
+        logger.info("seller_import_completed job_id=%s rows=%s elapsed_seconds=%.3f",job_id,processed,time.perf_counter()-import_started)
     except Exception as exc:
         s.rollback()
         job=s.get(SellerImportJob,job_id)
