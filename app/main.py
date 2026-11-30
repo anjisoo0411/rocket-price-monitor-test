@@ -197,7 +197,7 @@ def migrate_product_columns():
             conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN price_basis VARCHAR(20) NOT NULL DEFAULT '판매가'")
 migrate_product_columns()
 
-app = FastAPI(title="Rocket Price Investigation", version="0.7.9")
+app = FastAPI(title="Rocket Price Investigation", version="0.8.0")
 app.mount("/static", StaticFiles(directory=str(BASE / "app" / "static")), name="static")
 
 def db():
@@ -236,7 +236,7 @@ def home(): return (BASE / "app" / "static" / "index.html").read_text(encoding="
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok", "version":"0.7.9", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
+    return {"status":"ok", "version":"0.8.0", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
 
 @app.get("/api/summary", dependencies=[Depends(auth)])
 def summary(s: Session=Depends(db)):
@@ -549,29 +549,60 @@ def _device_model_keys(value):
             keys.add("ipad" + (f"-{family}" if family else "") + (f"-{generation}" if generation else ""))
     return keys
 
-def _seller_offer_matches(offers, product: Optional[Product], crawl_name: str, coupang_price: int):
+def _prepare_seller_offers(offer_rows):
+    """Parse each seller title once and index candidates by distinctive words/barcode."""
+    rows = {}
+    by_identity_word = {}
+    by_barcode = {}
+    for offer, source in offer_rows:
+        leading = _leading_identity_tokens(offer.product_name)
+        row = {
+            "offer": offer,
+            "source": source,
+            "quantity": _package_quantity(offer.product_name),
+            "models": frozenset(_device_model_keys(offer.product_name)),
+            "leading": leading,
+            "leading_set": frozenset(leading),
+        }
+        key = id(offer)
+        rows[key] = row
+        for word in row["leading_set"]:
+            by_identity_word.setdefault(word, set()).add(key)
+        barcode = (offer.barcode or "").strip()
+        if barcode:
+            by_barcode.setdefault(barcode, set()).add(key)
+    return {"rows": rows, "by_identity_word": by_identity_word, "by_barcode": by_barcode}
+
+def _seller_offer_matches(offer_index, product: Optional[Product], crawl_name: str, coupang_price: int):
     """Return different-priced own-store offers, ranking verified identifiers first."""
-    if not offers: return []
-    target_barcode = (product.barcode or "").strip() if product else ""
+    if not offer_index or not offer_index["rows"]: return []
     # The current crawl title describes the listing being compared; only fall back to
     # the product master when the crawl title is absent.
     target_name = crawl_name or (product.name if product else "")
     target_quantity = _package_quantity(crawl_name) or _package_quantity(product.name if product else "")
     target_models = _device_model_keys(crawl_name) or _device_model_keys(product.name if product else "")
     target_leading = _leading_identity_tokens(target_name)
+    target_barcode = (product.barcode or "").strip() if product else ""
+    candidate_ids=set()
+    for word in set(target_leading):
+        candidate_ids.update(offer_index["by_identity_word"].get(word, ()))
+    if target_barcode:
+        candidate_ids.update(offer_index["by_barcode"].get(target_barcode, ()))
     scored=[]
-    for offer, source in offers:
+    for candidate_id in candidate_ids:
+        prepared=offer_index["rows"][candidate_id]
+        offer=prepared["offer"]; source=prepared["source"]
         if offer.price == coupang_price: continue
-        candidate_quantity = _package_quantity(offer.product_name)
+        candidate_quantity = prepared["quantity"]
         if target_quantity is not None and candidate_quantity is not None and target_quantity != candidate_quantity:
             continue
-        candidate_models = _device_model_keys(offer.product_name)
+        candidate_models = prepared["models"]
         # A title that explicitly names a different phone model is not a product match,
         # even if its generic terms or barcode happen to overlap.
         if target_models and candidate_models and not (target_models & candidate_models):
             continue
-        candidate_leading = _leading_identity_tokens(offer.product_name)
-        leading_matches = list(dict.fromkeys(word for word in target_leading if word in set(candidate_leading)))
+        candidate_leading = prepared["leading"]
+        leading_matches = [word for word in target_leading if word in prepared["leading_set"]]
         if target_barcode and offer.barcode and target_barcode == offer.barcode:
             score=1.0; evidence="바코드 일치"
             if len(leading_matches) < 2:
@@ -704,12 +735,14 @@ def list_crawl_batches(s: Session=Depends(db)):
 
 @app.get("/api/crawl-batches/compare", dependencies=[Depends(auth)])
 def compare_crawl_batches(previous_id: int, current_id: int, s: Session=Depends(db)):
+    comparison_started=time.perf_counter()
     old=s.get(CrawlBatch,previous_id); new=s.get(CrawlBatch,current_id)
     if not old or not new or old.id==new.id: raise HTTPException(400,"서로 다른 두 날짜의 배치를 선택해 주세요.")
     a={x.option_id:x for x in s.query(CrawlRow).filter_by(batch_id=old.id).all()}; b={x.option_id:x for x in s.query(CrawlRow).filter_by(batch_id=new.id).all()}
     ids=set(a)&set(b); products={}
     latest_offer_ids=s.query(func.max(SellerOfferBatch.id).label("id")).filter(SellerOfferBatch.status=="completed").group_by(SellerOfferBatch.source).subquery()
     offer_rows=s.query(SellerOffer,SellerOfferBatch.source).join(SellerOfferBatch,SellerOfferBatch.id==SellerOffer.batch_id).join(latest_offer_ids,SellerOfferBatch.id==latest_offer_ids.c.id).all()
+    offer_index=_prepare_seller_offers(offer_rows)
     for p in s.query(Product).filter(Product.option_id.in_(ids)).all(): products.setdefault(p.option_id,[]).append(p)
     out=[]; missing_master=0; price_changed_count=0; inventory_changed_count=0
     for oid in ids:
@@ -725,7 +758,7 @@ def compare_crawl_batches(previous_id: int, current_id: int, s: Session=Depends(
         p=matched[0] if len(matched)==1 else None
         name=(p.name if p else y.name)
         url=f"https://www.coupang.com/vp/products/{urllib.parse.quote(y.exposure_id,safe='')}?vendorItemId={urllib.parse.quote(oid,safe='')}" if y.exposure_id else None
-        seller_matches=_seller_offer_matches(offer_rows,p,y.name,y.price) if "price" in change_types else []
+        seller_matches=_seller_offer_matches(offer_index,p,y.name,y.price) if "price" in change_types else []
         out.append({"option_id":oid,"sku_id":p.sku_id if p else None,"name":name,"crawl_name":y.name,"barcode":p.barcode if p else None,
           "previous_price":x.price,"current_price":y.price,"delta":y.price-x.price,"previous_stock":x.stock,"current_stock":y.stock,
           "previous_sold_out":x.sold_out,"current_sold_out":y.sold_out,"previous_date":old.crawl_date,"current_date":new.crawl_date,
@@ -734,6 +767,7 @@ def compare_crawl_batches(previous_id: int, current_id: int, s: Session=Depends(
           "match_evidence":("마스터 옵션ID 일치" if p else "마스터에서 옵션ID를 찾지 못함; 크롤링 상품명으로 표시"),
           "seller_price_matches":seller_matches})
     out.sort(key=lambda v:abs(v["delta"]),reverse=True)
+    logger.info("crawl_comparison_completed previous_id=%s current_id=%s compared=%s changed=%s price_changed=%s seller_offers=%s elapsed_seconds=%.3f",old.id,new.id,len(ids),len(out),price_changed_count,len(offer_index["rows"]),time.perf_counter()-comparison_started)
     return {"previous":{"id":old.id,"date":old.crawl_date,"row_count":old.row_count},"current":{"id":new.id,"date":new.crawl_date,"row_count":new.row_count},
       "compared_count":len(ids),"changed_count":len(out),"price_changed_count":price_changed_count,"inventory_changed_count":inventory_changed_count,
       "previous_only_count":len(set(a)-set(b)),"current_only_count":len(set(b)-set(a)),
