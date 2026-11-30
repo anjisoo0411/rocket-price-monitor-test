@@ -197,7 +197,7 @@ def migrate_product_columns():
             conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN price_basis VARCHAR(20) NOT NULL DEFAULT '판매가'")
 migrate_product_columns()
 
-app = FastAPI(title="Rocket Price Investigation", version="0.8.1")
+app = FastAPI(title="Rocket Price Investigation", version="0.8.2")
 app.mount("/static", StaticFiles(directory=str(BASE / "app" / "static")), name="static")
 
 def db():
@@ -236,7 +236,7 @@ def home(): return (BASE / "app" / "static" / "index.html").read_text(encoding="
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok", "version":"0.8.1", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
+    return {"status":"ok", "version":"0.8.2", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
 
 @app.get("/api/summary", dependencies=[Depends(auth)])
 def summary(s: Session=Depends(db)):
@@ -486,6 +486,7 @@ def _leading_identity_tokens(value):
     model_patterns = (
         r"(?:갤럭시|galaxy|samsung|삼성)?\s*(?:z\s*)?(?:fold|폴드|flip|플립)\s*\d{1,2}(?:\s*(?:ultra|울트라|plus|플러스))?",
         r"(?:갤럭시|galaxy|samsung|삼성)\s*(?:s|a)\s*\d{1,3}\s*(?:ultra|울트라|plus|플러스|fe|edge|엣지)?",
+        r"(?:갤럭시|galaxy|samsung|삼성)\s*(?:점프|jump)\s*\d{0,2}",
         r"(?<![a-z0-9])s\s*\d{1,2}\s*(?:ultra|울트라|plus|플러스|fe|edge|엣지)?",
         r"(?:아이폰|iphone)\s*\d{1,2}\s*(?:pro\s*max|프로\s*맥스|pro|프로|plus|플러스|mini|미니|air|에어)?",
         r"(?:ipad|아이패드)\s*(?:pro|air|mini|프로|에어|미니)?\s*\d{0,2}",
@@ -515,6 +516,21 @@ def _package_quantity(value):
     else: unit = "piece"
     return amount, unit
 
+def _package_signature(value):
+    """Keep all explicit counts in order, including piece-per-set boundaries."""
+    signature=[]
+    pattern=re.compile(r"(?<!\d)(\d[\d,]*)\s*(개입|세트|팩|매|장|개|입|pcs?|sets?|packs?|p)(?![a-z0-9])",re.IGNORECASE)
+    text=value or ""
+    for match in pattern.finditer(text):
+        amount=int(match.group(1).replace(",","")); unit=match.group(2).lower()
+        if unit in {"세트","set","sets"}: normalized="set"
+        elif unit in {"팩","pack","packs"}: normalized="pack"
+        else: normalized="piece"
+        tail=text[match.end():match.end()+12].lower()
+        boundary="per_set" if re.match(r"\s*(?:세트|set)(?=[\s,;:/+)]|$)",tail) else "standalone"
+        signature.append((amount,normalized,boundary))
+    return tuple(signature)
+
 def _device_model_keys(value):
     """Return explicit phone model identifiers so category words cannot bridge unlike devices."""
     text = (value or "").lower()
@@ -538,6 +554,8 @@ def _device_model_keys(value):
                 keys.add(f"galaxy-m{match.group(1)}")
             for match in re.finditer(r"와이드\s*(\d{1,2})|wide\s*(\d{1,2})", text):
                 keys.add(f"galaxy-wide{match.group(1) or match.group(2)}")
+    for match in re.finditer(r"(?:갤럭시|galaxy|samsung|삼성)\s*(?:점프|jump)\s*(\d{0,2})", text):
+        keys.add("galaxy-jump" + (match.group(1) if match.group(1) else ""))
     for match in re.finditer(r"(?<![a-z0-9])(?:z\s*)?(fold|폴드|flip|플립)\s*(\d{1,2})(?!\d)", text):
         family = "fold" if match.group(1) in {"fold", "폴드"} else "flip"
         keys.add(f"galaxy-z-{family}{match.group(2)}")
@@ -598,7 +616,7 @@ def _prepare_seller_offers(offer_rows):
         row = {
             "offer": offer,
             "source": source,
-            "quantity": _package_quantity(offer.product_name),
+            "quantity": _package_signature(offer.product_name),
             "models": frozenset(_device_model_keys(offer.product_name)),
             "colors": frozenset(_color_keys(offer.product_name)),
             "types": frozenset(_product_type_keys(offer.product_name)),
@@ -618,11 +636,12 @@ def _seller_offer_matches(offer_index, product: Optional[Product], crawl_name: s
     """Return candidates only when explicit device, color, package and sellable form agree."""
     if not offer_index or not offer_index["rows"]: return []
     target_name=crawl_name or (product.name if product else "")
-    target_quantity=_package_quantity(target_name)
+    target_quantity=_package_signature(target_name)
     target_models=_device_model_keys(target_name)
     target_colors=_color_keys(target_name)
     target_types=_product_type_keys(target_name)
     target_leading=_leading_identity_tokens(target_name)
+    target_prefix=target_leading[:2]
     target_barcode=(product.barcode or "").strip() if product else ""
     candidate_ids=set()
     for word in set(target_leading): candidate_ids.update(offer_index["by_identity_word"].get(word,()))
@@ -633,17 +652,19 @@ def _seller_offer_matches(offer_index, product: Optional[Product], crawl_name: s
         offer=prepared["offer"]; source=prepared["source"]
         if offer.price==coupang_price: continue
         candidate_quantity=prepared["quantity"]
+        candidate_prefix=prepared["leading"][:2]
         candidate_models=prepared["models"]
         candidate_colors=prepared["colors"]
         candidate_types=prepared["types"]
         # If the Coupang title states these attributes, an absent or conflicting value is not safe to compare.
         if target_models and not (target_models & candidate_models): continue
         if target_colors and target_colors != candidate_colors: continue
-        if target_quantity is not None and target_quantity != candidate_quantity: continue
+        if target_quantity and target_quantity != candidate_quantity: continue
         if target_types and target_types != candidate_types: continue
         leading_matches=[word for word in target_leading if word in prepared["leading_set"]]
+        if target_prefix and (len(candidate_prefix)<len(target_prefix) or candidate_prefix[:len(target_prefix)] != target_prefix): continue
         exact_barcode=bool(target_barcode and offer.barcode and target_barcode==offer.barcode)
-        confirmed_attributes=sum((bool(target_models),bool(target_colors),target_quantity is not None,bool(target_types)))
+        confirmed_attributes=sum((bool(target_models),bool(target_colors),bool(target_quantity),bool(target_types)))
         minimum_identity_words=1 if confirmed_attributes>=3 else 2
         if not exact_barcode and (len(target_leading)<minimum_identity_words or len(prepared["leading"])<minimum_identity_words or len(leading_matches)<minimum_identity_words): continue
         if exact_barcode:
@@ -653,7 +674,8 @@ def _seller_offer_matches(offer_index, product: Optional[Product], crawl_name: s
             evidence=f"상품 정체성 단어 {len(leading_matches)}개 일치 ({', '.join(leading_matches[:4])})"
         if target_models: evidence += " · 기종 일치"
         if target_colors: evidence += " · 색상 일치"
-        if target_quantity is not None: evidence += " · 구성 수량·단위 일치"
+        if target_quantity: evidence += " · 구성 수량·단위·구분 일치"
+        if target_prefix: evidence += " · 상품명 첫 핵심어 일치"
         if target_types: evidence += " · 상품 종류 일치"
         candidate_url=offer.url
         if not candidate_url and ("스마트스토어" in source.lower() or "smartstore" in source.lower()):
