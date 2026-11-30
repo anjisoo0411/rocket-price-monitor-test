@@ -151,11 +151,13 @@ class SellerOffer(Base):
     batch_id: Mapped[int] = mapped_column(ForeignKey("seller_offer_batches.id", ondelete="CASCADE"), index=True)
     source_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     smartstore_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
+    marketplace_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     seller_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     barcode: Mapped[Optional[str]] = mapped_column(String(40), nullable=True, index=True)
     product_name: Mapped[str] = mapped_column(String(700), index=True)
     price: Mapped[int] = mapped_column(Integer)
-    price_basis: Mapped[str] = mapped_column(String(20), default="판매가")
+    shipping_price: Mapped[int] = mapped_column(Integer, default=0)
+    price_basis: Mapped[str] = mapped_column(String(30), default="판매가")
     seller: Mapped[Optional[str]] = mapped_column(String(250), nullable=True)
     url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
@@ -194,10 +196,18 @@ def migrate_product_columns():
     offer_columns = {c["name"] for c in inspect(engine).get_columns("seller_offers")}
     if "price_basis" not in offer_columns:
         with engine.begin() as conn:
-            conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN price_basis VARCHAR(20) NOT NULL DEFAULT '판매가'")
+            conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN price_basis VARCHAR(30) NOT NULL DEFAULT '판매가'")
+    offer_columns = {c["name"] for c in inspect(engine).get_columns("seller_offers")}
+    if "shipping_price" not in offer_columns:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN shipping_price INTEGER NOT NULL DEFAULT 0")
+    offer_columns = {c["name"] for c in inspect(engine).get_columns("seller_offers")}
+    if "marketplace_product_id" not in offer_columns:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN marketplace_product_id VARCHAR(100)")
 migrate_product_columns()
 
-app = FastAPI(title="Rocket Price Investigation", version="0.8.2")
+app = FastAPI(title="Rocket Price Investigation", version="0.9.0")
 app.mount("/static", StaticFiles(directory=str(BASE / "app" / "static")), name="static")
 
 def db():
@@ -236,7 +246,7 @@ def home(): return (BASE / "app" / "static" / "index.html").read_text(encoding="
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok", "version":"0.8.2", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
+    return {"status":"ok", "version":"0.9.0", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
 
 @app.get("/api/summary", dependencies=[Depends(auth)])
 def summary(s: Session=Depends(db)):
@@ -418,7 +428,8 @@ def _iter_seller_export(filename: str, raw: bytes):
         "seller_code": {"판매자상품코드", "판매자코드", "상품코드", "판매자관리코드"},
         "barcode": {"바코드", "표준바코드", "EAN", "UPC"},
         "url": {"상품URL", "상품주소", "스마트스토어URL", "판매URL", "URL"},
-        "seller": {"판매처", "스토어명", "판매자명", "판매자"},
+        "seller": {"판매처", "스토어명", "판매자명", "판매자", "사이트", "마켓", "판매사이트", "채널"},
+        "shipping": {"배송비", "배송료", "배송비(원)", "배송료(원)"},
     }
     def normalized(v):
         return re.sub(r"[\s_()（）\-]+", "", str(v or "").strip()).lower()
@@ -461,13 +472,29 @@ def _iter_seller_export(filename: str, raw: bytes):
                 if price <= 0: continue
                 product_id=clean(cell(row,"product_id")); code=clean(cell(row,"seller_code")); barcode=clean(cell(row,"barcode"))
                 if not barcode and code and re.fullmatch(r"\d{8,14}", code): barcode=code
+                site_name=clean(cell(row,"seller"))
+                raw_shipping=cell(row,"shipping")
+                try: shipping_price=int(float(str(raw_shipping).replace(",","").replace("원","").strip())) if raw_shipping not in (None,"") else 0
+                except (TypeError,ValueError): raise HTTPException(400,f"배송비 숫자 형식을 확인해 주세요: {name[:80]}")
+                if shipping_price<0: raise HTTPException(400,f"배송비는 0원 이상이어야 합니다: {name[:80]}")
+                site_key=(site_name or "").lower().replace(" ","")
+                is_auction="옥션" in site_key or "auction" in site_key
+                is_gmarket="지마켓" in site_key or "g마켓" in site_key or "gmarket" in site_key
+                is_ebay_site=is_auction or is_gmarket
                 url=clean(cell(row,"url"))
                 if url and not url.startswith(("https://","http://")): url=None
+                if not url and product_id and is_auction:
+                    url=f"https://itempage3.auction.co.kr/DetailView.aspx?ItemNo={urllib.parse.quote(product_id,safe='')}"
+                elif not url and product_id and is_gmarket:
+                    url=f"https://item.gmarket.co.kr/Item?goodscode={urllib.parse.quote(product_id,safe='')}"
+                if indexes.get("shipping") is not None and shipping_price>0 and price_basis=="판매가": price_basis="판매가+배송비"
                 key=product_id or code or f"{normalized(name)}|{price}"
                 if key in seen: key=f"{key}|{row_no}"
                 seen.add(key); count += 1
-                yield {"source_product_id":key,"smartstore_product_id":product_id,"seller_code":code,"barcode":barcode,"product_name":name,"price":price,"price_basis":price_basis,
-                       "seller":clean(cell(row,"seller")),"url":url}
+                yield {"source_product_id":key,"smartstore_product_id":product_id if not is_ebay_site else None,
+                       "marketplace_product_id":product_id if is_ebay_site else None,"seller_code":code,"barcode":barcode,
+                       "product_name":name,"price":price,"shipping_price":shipping_price,"price_basis":price_basis,
+                       "seller":site_name,"url":url}
             if not count: raise HTTPException(400, "판매자센터 파일에 가져올 상품 행이 없습니다.")
         finally:
             if wb: wb.close()
@@ -681,13 +708,17 @@ def _seller_offer_matches(offer_index, product: Optional[Product], crawl_name: s
         if not candidate_url and ("스마트스토어" in source.lower() or "smartstore" in source.lower()):
             product_number=(offer.smartstore_product_id or "").strip()
             if re.fullmatch(r"\d{6,20}",product_number): candidate_url=f"https://smartstore.naver.com/excci/products/{product_number}"
-        scored.append({"source":source,"product_name":offer.product_name,"price":offer.price,"price_basis":offer.price_basis or "판매가","price_delta":offer.price-coupang_price,
+        shipping_price=int(getattr(offer,"shipping_price",0) or 0)
+        comparison_price=offer.price+shipping_price
+        scored.append({"source":source,"product_name":offer.product_name,"price":offer.price,"shipping_price":shipping_price,"comparison_price":comparison_price,
+          "price_basis":offer.price_basis or "판매가","price_delta":comparison_price-coupang_price,
           "seller":offer.seller or source,"url":candidate_url,"seller_code":offer.seller_code,"barcode":offer.barcode,"match_score":round(score,3),
           "leading_match_count":len(leading_matches),"match_evidence":evidence,"is_same_price":False})
     by_source={}
     for row in sorted(scored,key=lambda x:(x["match_score"],abs(x["price_delta"])),reverse=True):
-        by_source.setdefault(row["source"],[])
-        if len(by_source[row["source"]])<3: by_source[row["source"]].append(row)
+        source_key=(row["source"],row.get("seller") or "")
+        by_source.setdefault(source_key,[])
+        if len(by_source[source_key])<3: by_source[source_key].append(row)
     return [row for source_rows in by_source.values() for row in source_rows]
 
 def _run_seller_import(job_id: int, source: str, filename: str, raw: bytes):
