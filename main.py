@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
-import csv, io, os, secrets, urllib.parse, json, re
+import csv, io, os, secrets, urllib.parse, json, re, logging
+from itertools import chain, islice
 from typing import Optional
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header, Form, BackgroundTasks
@@ -23,6 +24,7 @@ class Settings(BaseSettings):
         extra = "ignore"
 
 settings = Settings()
+logger = logging.getLogger("rocket_price_monitor")
 if settings.database_url.startswith("postgres://"):
     settings.database_url = settings.database_url.replace("postgres://", "postgresql+psycopg://", 1)
 elif settings.database_url.startswith("postgresql://"):
@@ -77,6 +79,17 @@ class ImportJob(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
+class SellerImportJob(Base):
+    __tablename__ = "seller_import_jobs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source: Mapped[str] = mapped_column(String(100))
+    source_filename: Mapped[str] = mapped_column(String(300))
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    processed: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
 class CrawlBatch(Base):
     __tablename__ = "crawl_batches"
     __table_args__ = (UniqueConstraint("crawl_date", name="uq_crawl_batch_date"),)
@@ -122,6 +135,7 @@ class SellerOfferBatch(Base):
     source: Mapped[str] = mapped_column(String(100), index=True)
     source_filename: Mapped[str] = mapped_column(String(300))
     row_count: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="completed", index=True)
     imported_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc), index=True)
 
 class SellerOffer(Base):
@@ -130,10 +144,12 @@ class SellerOffer(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("seller_offer_batches.id", ondelete="CASCADE"), index=True)
     source_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
+    smartstore_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     seller_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     barcode: Mapped[Optional[str]] = mapped_column(String(40), nullable=True, index=True)
     product_name: Mapped[str] = mapped_column(String(700), index=True)
     price: Mapped[int] = mapped_column(Integer)
+    price_basis: Mapped[str] = mapped_column(String(20), default="판매가")
     seller: Mapped[Optional[str]] = mapped_column(String(250), nullable=True)
     url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
@@ -161,9 +177,21 @@ def migrate_product_columns():
         for name, sql_type in additions.items():
             if name not in existing:
                 conn.exec_driver_sql(f"ALTER TABLE products ADD COLUMN {name} {sql_type}")
+    batch_columns = {c["name"] for c in inspect(engine).get_columns("seller_offer_batches")}
+    if "status" not in batch_columns:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE seller_offer_batches ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'completed'")
+    offer_columns = {c["name"] for c in inspect(engine).get_columns("seller_offers")}
+    if "smartstore_product_id" not in offer_columns:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN smartstore_product_id VARCHAR(100)")
+    offer_columns = {c["name"] for c in inspect(engine).get_columns("seller_offers")}
+    if "price_basis" not in offer_columns:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN price_basis VARCHAR(20) NOT NULL DEFAULT '판매가'")
 migrate_product_columns()
 
-app = FastAPI(title="Rocket Price Investigation", version="0.7.0")
+app = FastAPI(title="Rocket Price Investigation", version="0.7.8")
 app.mount("/static", StaticFiles(directory=str(BASE / "app" / "static")), name="static")
 
 def db():
@@ -202,7 +230,7 @@ def home(): return (BASE / "app" / "static" / "index.html").read_text(encoding="
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok", "version":"0.7.0", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
+    return {"status":"ok", "version":"0.7.8", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
 
 @app.get("/api/summary", dependencies=[Depends(auth)])
 def summary(s: Session=Depends(db)):
@@ -360,27 +388,27 @@ def _read_crawl_file(filename: str, raw: bytes):
     if not result: raise HTTPException(400, "가져올 데이터 행이 없습니다.")
     return result
 
-def _read_seller_export(filename: str, raw: bytes):
-    """Read a seller-center product list export. No seller-site crawling is performed."""
+def _iter_seller_export(filename: str, raw: bytes):
+    """Yield normalized seller rows without materializing the full CSV matrix."""
+    wb = None
+    csv_stream = None
     if filename.lower().endswith((".xlsx", ".xlsm")):
         wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        try:
-            ws = wb.active
-            matrix = list(ws.iter_rows(values_only=True))
-        finally:
-            wb.close()
+        iterator = wb.active.iter_rows(values_only=True)
     elif filename.lower().endswith(".csv"):
         try:
             content = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
             content = raw.decode("cp949")
-        matrix = list(csv.reader(io.StringIO(content)))
+        csv_stream = io.StringIO(content, newline="")
+        iterator = csv.reader(csv_stream)
     else:
         raise HTTPException(400, ".xlsx 또는 .csv 판매자센터 내보내기 파일을 선택해 주세요.")
     aliases = {
         "name": {"상품명", "스마트스토어상품명", "판매상품명", "상품명(스마트스토어)"},
         "price": {"판매가", "판매가격", "상품판매가", "판매가(원)", "판매가격(원)"},
-        "product_id": {"상품번호", "스마트스토어상품번호", "상품ID", "상품ID(스마트스토어)"},
+        "discount_price": {"할인가", "할인가격", "할인판매가", "할인 판매가", "할인가(원)"},
+        "product_id": {"상품번호", "스마트스토어상품번호", "상품번호(스마트스토어)", "상품번호스마트스토어", "상품ID", "상품ID(스마트스토어)"},
         "seller_code": {"판매자상품코드", "판매자코드", "상품코드", "판매자관리코드"},
         "barcode": {"바코드", "표준바코드", "EAN", "UPC"},
         "url": {"상품URL", "상품주소", "스마트스토어URL", "판매URL", "URL"},
@@ -390,12 +418,15 @@ def _read_seller_export(filename: str, raw: bytes):
         return re.sub(r"[\s_()（）\-]+", "", str(v or "").strip()).lower()
     normalized_aliases = {key:{normalized(v) for v in values} for key,values in aliases.items()}
     header_row = None; indexes = None
-    for row_no, row in enumerate(matrix[:30]):
+    prefix = list(islice(iterator, 30))
+    for row_no, row in enumerate(prefix):
         names = [normalized(v) for v in row]
         found = {key: next((i for i,v in enumerate(names) if v in vals), None) for key,vals in normalized_aliases.items()}
-        if found["name"] is not None and found["price"] is not None:
+        if found["name"] is not None and (found["price"] is not None or found["discount_price"] is not None):
             header_row = row_no; indexes = found; break
     if indexes is None:
+        if wb: wb.close()
+        if csv_stream: csv_stream.close()
         raise HTTPException(400, "판매자센터 파일에서 상품명과 판매가 열을 찾지 못했습니다. 내보낸 원본 파일을 선택해 주세요.")
     def cell(row, key):
         i = indexes.get(key)
@@ -404,73 +435,231 @@ def _read_seller_export(filename: str, raw: bytes):
         if v in (None, ""): return None
         if isinstance(v, (int,float)) and float(v).is_integer(): return str(int(v))
         return str(v).strip()
-    result=[]; seen=set()
-    for row_no, row in enumerate(matrix[header_row+1:], start=header_row+1):
-        name = clean(cell(row,"name"))
-        if not name: continue
-        raw_price = cell(row,"price")
-        try: price = int(float(str(raw_price).replace(",","").replace("원","").strip()))
-        except (TypeError, ValueError):
-            # Ignore summary/header lines, but reject actual named products with invalid prices.
-            raise HTTPException(400, f"판매가 숫자 형식을 확인해 주세요: {name[:80]}")
-        if price <= 0: continue
-        product_id=clean(cell(row,"product_id")); code=clean(cell(row,"seller_code")); barcode=clean(cell(row,"barcode"))
-        # SmartStore exports commonly place the barcode in seller product code.
-        if not barcode and code and re.fullmatch(r"\d{8,14}", code): barcode=code
-        url=clean(cell(row,"url"))
-        if url and not url.startswith(("https://","http://")): url=None
-        key=product_id or code or f"{normalized(name)}|{price}"
-        if key in seen: key=f"{key}|{row_no}"
-        seen.add(key)
-        result.append({"source_product_id":key,"seller_code":code,"barcode":barcode,"product_name":name,"price":price,
-                       "seller":clean(cell(row,"seller")),"url":url})
-    if not result: raise HTTPException(400, "판매자센터 파일에 가져올 상품 행이 없습니다.")
-    return result
+    def generate():
+        seen=set(); count=0
+        try:
+            for row_no, row in enumerate(chain(prefix[header_row+1:], iterator), start=header_row+1):
+                name = clean(cell(row,"name"))
+                if not name: continue
+                raw_discount = cell(row,"discount_price")
+                price_basis = "할인가"
+                try:
+                    discount_value = int(float(str(raw_discount).replace(",","").replace("원","").strip())) if raw_discount not in (None, "") else 0
+                except (TypeError, ValueError):
+                    discount_value = 0
+                raw_price = raw_discount if discount_value > 0 else cell(row,"price")
+                if discount_value <= 0: price_basis = "판매가"
+                try: price = discount_value if discount_value > 0 else int(float(str(raw_price).replace(",","").replace("원","").strip()))
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"판매가 숫자 형식을 확인해 주세요: {name[:80]}")
+                if price <= 0: continue
+                product_id=clean(cell(row,"product_id")); code=clean(cell(row,"seller_code")); barcode=clean(cell(row,"barcode"))
+                if not barcode and code and re.fullmatch(r"\d{8,14}", code): barcode=code
+                url=clean(cell(row,"url"))
+                if url and not url.startswith(("https://","http://")): url=None
+                key=product_id or code or f"{normalized(name)}|{price}"
+                if key in seen: key=f"{key}|{row_no}"
+                seen.add(key); count += 1
+                yield {"source_product_id":key,"smartstore_product_id":product_id,"seller_code":code,"barcode":barcode,"product_name":name,"price":price,"price_basis":price_basis,
+                       "seller":clean(cell(row,"seller")),"url":url}
+            if not count: raise HTTPException(400, "판매자센터 파일에 가져올 상품 행이 없습니다.")
+        finally:
+            if wb: wb.close()
+            if csv_stream: csv_stream.close()
+    return generate()
 
-def _name_tokens(value):
-    tokens = re.findall(r"[0-9a-z가-힣]+", (value or "").lower())
-    ignored = {"엑씨", "엑시", "휴대폰", "스마트폰", "케이스", "보호", "필름", "갤럭시", "맥세이프", "호환", "용", "용품"}
-    return {t for t in tokens if len(t) > 1 and t not in ignored}
+def _read_seller_export(filename: str, raw: bytes):
+    """Compatibility helper for small test inputs; the production import streams rows."""
+    return list(_iter_seller_export(filename, raw))
+
+def _leading_identity_tokens(value):
+    """Extract the first product-descriptor words after removing model, pack, and color tails."""
+    text = (value or "").lower()
+    model_patterns = (
+        r"(?:갤럭시|galaxy|samsung|삼성)?\s*(?:z\s*)?(?:fold|폴드|flip|플립)\s*\d{1,2}(?:\s*(?:ultra|울트라|plus|플러스))?",
+        r"(?:갤럭시|galaxy|samsung|삼성)\s*(?:s|a)\s*\d{1,3}\s*(?:ultra|울트라|plus|플러스|fe|edge|엣지)?",
+        r"(?<![a-z0-9])s\s*\d{1,2}\s*(?:ultra|울트라|plus|플러스|fe|edge|엣지)?",
+        r"(?:아이폰|iphone)\s*\d{1,2}\s*(?:pro\s*max|프로\s*맥스|pro|프로|plus|플러스|mini|미니|air|에어)?",
+        r"(?:ipad|아이패드)\s*(?:pro|air|mini|프로|에어|미니)?\s*\d{0,2}",
+    )
+    for pattern in model_patterns:
+        text = re.sub(pattern, " ", text)
+    text = re.sub(r"(?<!\d)\d[\d,]*\s*(?:개입|세트|팩|매|장|개|입|pcs?|sets?|packs?)(?![a-z0-9])", " ", text)
+    colors = r"블랙|화이트|퍼플|실버|그레이|그레이|그린|핑크|블루|네이비|골드|투명|클리어|레드|옐로우|베이지|브라운|라벤더|민트|보라|검정|흰색|검은색|black|white|purple|silver|gray|grey|green|pink|blue|navy|gold|clear|red|yellow|beige|brown|lavender|mint"
+    text = re.sub(rf"(?<![가-힣a-z])(?:{colors})(?![가-힣a-z])", " ", text)
+    tokens = re.findall(r"[0-9a-z가-힣]+", text)
+    ignored = {"엑씨", "엑시", "excci", "휴대폰", "스마트폰", "케이스", "보호", "필름", "갤럭시", "맥세이프", "호환", "용", "용품", "세트", "세트형", "색상", "컬러", "9h"}
+    return [t for t in tokens if len(t) > 1 and t not in ignored][:6]
+
+def _package_quantity(value):
+    """Extract an explicit sellable pack count, keeping set/pack distinct from pieces."""
+    pattern = re.compile(r"(?<!\d)(\d[\d,]*)\s*(개입|세트|팩|매|장|개|입|pcs?|sets?|packs?)(?![a-z0-9])", re.IGNORECASE)
+    matches = list(pattern.finditer(value or ""))
+    if not matches: return None
+    match = matches[-1]
+    amount = int(match.group(1).replace(",", ""))
+    unit = match.group(2).lower()
+    if unit in {"세트", "set", "sets"}: unit = "set"
+    elif unit in {"팩", "pack", "packs"}: unit = "pack"
+    else: unit = "piece"
+    return amount, unit
+
+def _device_model_keys(value):
+    """Return explicit phone model identifiers so category words cannot bridge unlike devices."""
+    text = (value or "").lower()
+    keys = set()
+    galaxy_context = bool(re.search(r"갤럭시|galaxy|samsung|삼성", text))
+    if galaxy_context and re.search(r"갤럭시\s*탭|galaxy\s*tab", text):
+        for match in re.finditer(r"(?:갤럭시\s*탭|galaxy\s*tab)\s*(s|a)\s*(\d{1,3})\s*(ultra|울트라|plus|플러스)?", text):
+            line = match.group(1).lower()
+            tier = (match.group(3) or "").lower()
+            tier = {"울트라":"ultra", "플러스":"plus"}.get(tier, tier)
+            keys.add(f"galaxy-tab-{line}{match.group(2)}" + (f"-{tier}" if tier else ""))
+    else:
+        for match in re.finditer(r"(?<![a-z0-9])s\s*(\d{1,2})\s*(ultra|울트라|plus|플러스|fe|edge|엣지)?(?![a-z0-9])", text):
+            tier = (match.group(2) or "").lower()
+            tier = {"울트라":"ultra", "플러스":"plus", "엣지":"edge"}.get(tier, tier)
+            keys.add(f"galaxy-s{match.group(1)}" + (f"-{tier}" if tier else ""))
+        if galaxy_context:
+            for match in re.finditer(r"(?<![a-z0-9])a\s*(\d{2,3})(?!\d)", text):
+                keys.add(f"galaxy-a{match.group(1)}")
+    for match in re.finditer(r"(?<![a-z0-9])(?:z\s*)?(fold|폴드|flip|플립)\s*(\d{1,2})(?!\d)", text):
+        family = "fold" if match.group(1) in {"fold", "폴드"} else "flip"
+        keys.add(f"galaxy-z-{family}{match.group(2)}")
+    for match in re.finditer(r"(?:아이폰|iphone)\s*(\d{1,2})\s*(pro\s*max|프로\s*맥스|pro|프로|plus|플러스|mini|미니|air|에어)?", text):
+        tier = re.sub(r"\s+", "", (match.group(2) or "").lower())
+        tier = {"프로맥스":"promax", "프로":"pro", "플러스":"plus", "미니":"mini", "에어":"air"}.get(tier, tier)
+        keys.add(f"iphone-{match.group(1)}" + (f"-{tier}" if tier else ""))
+    if re.search(r"ipad|아이패드", text):
+        for match in re.finditer(r"(?:ipad|아이패드)\s*(pro|air|mini|프로|에어|미니)?\s*(\d{1,2})?", text):
+            family = (match.group(1) or "").lower()
+            family = {"프로":"pro", "에어":"air", "미니":"mini"}.get(family, family)
+            generation = match.group(2) or ""
+            keys.add("ipad" + (f"-{family}" if family else "") + (f"-{generation}" if generation else ""))
+    return keys
 
 def _seller_offer_matches(offers, product: Optional[Product], crawl_name: str, coupang_price: int):
     """Return different-priced own-store offers, ranking verified identifiers first."""
     if not offers: return []
     target_barcode = (product.barcode or "").strip() if product else ""
-    target_tokens = _name_tokens(product.name if product else crawl_name)
+    # The current crawl title describes the listing being compared; only fall back to
+    # the product master when the crawl title is absent.
+    target_name = crawl_name or (product.name if product else "")
+    target_quantity = _package_quantity(crawl_name) or _package_quantity(product.name if product else "")
+    target_models = _device_model_keys(crawl_name) or _device_model_keys(product.name if product else "")
+    target_leading = _leading_identity_tokens(target_name)
     scored=[]
     for offer, source in offers:
         if offer.price == coupang_price: continue
+        candidate_quantity = _package_quantity(offer.product_name)
+        if target_quantity is not None and candidate_quantity is not None and target_quantity != candidate_quantity:
+            continue
+        candidate_models = _device_model_keys(offer.product_name)
+        # A title that explicitly names a different phone model is not a product match,
+        # even if its generic terms or barcode happen to overlap.
+        if target_models and candidate_models and not (target_models & candidate_models):
+            continue
+        candidate_leading = _leading_identity_tokens(offer.product_name)
+        leading_matches = list(dict.fromkeys(word for word in target_leading if word in set(candidate_leading)))
         if target_barcode and offer.barcode and target_barcode == offer.barcode:
             score=1.0; evidence="바코드 일치"
+            if len(leading_matches) < 2:
+                evidence += " · 상품명 앞부분 상이, 확인 필요"
         else:
-            candidate_tokens=_name_tokens(offer.product_name)
-            overlap=target_tokens & candidate_tokens
-            score=(len(overlap)/len(target_tokens | candidate_tokens)) if target_tokens and candidate_tokens else 0.0
-            if score < 0.28: continue
-            evidence=f"상품명 단어 유사도 {round(score*100)}%"
-        scored.append({"source":source,"product_name":offer.product_name,"price":offer.price,"price_delta":offer.price-coupang_price,
-                       "seller":offer.seller or source,"url":offer.url,"seller_code":offer.seller_code,"barcode":offer.barcode,
-                       "match_score":round(score,3),"match_evidence":evidence,"is_same_price":False})
+            # Do not let shared model, color, or generic trailing words make unrelated
+            # products look alike. At least two of the leading identity words must match.
+            if len(target_leading) < 2 or len(candidate_leading) < 2 or len(leading_matches) < 2:
+                continue
+            score=min(1.0, len(leading_matches)/min(6, len(target_leading), len(candidate_leading)))
+            evidence=f"상품명 앞부분 핵심어 {len(leading_matches)}개 일치 ({', '.join(leading_matches[:4])})"
+        if target_quantity is not None and candidate_quantity == target_quantity:
+            quantity_unit = {"piece":"개","set":"세트","pack":"팩"}[target_quantity[1]]
+            evidence += f" · 구성 수량 {target_quantity[0]}{quantity_unit} 일치"
+        if target_models and candidate_models and target_models & candidate_models:
+            evidence += " · 기종 일치"
+        elif target_models and not candidate_models:
+            evidence += " · 후보 기종명 미표기, 확인 필요"
+        candidate_url=offer.url
+        if not candidate_url and ("스마트스토어" in source.lower() or "smartstore" in source.lower()):
+            product_number=(offer.smartstore_product_id or "").strip()
+            if re.fullmatch(r"\d{6,20}",product_number):
+                candidate_url=f"https://smartstore.naver.com/excci/products/{product_number}"
+        scored.append({"source":source,"product_name":offer.product_name,"price":offer.price,"price_basis":offer.price_basis or "판매가","price_delta":offer.price-coupang_price,
+                       "seller":offer.seller or source,"url":candidate_url,"seller_code":offer.seller_code,"barcode":offer.barcode,
+                       "match_score":round(score,3),"leading_match_count":len(leading_matches),"match_evidence":evidence,"is_same_price":False})
     by_source={}
     for row in sorted(scored,key=lambda x:(x["match_score"],abs(x["price_delta"])),reverse=True):
         by_source.setdefault(row["source"],[])
         if len(by_source[row["source"]])<3: by_source[row["source"]].append(row)
     return [row for source_rows in by_source.values() for row in source_rows]
 
-@app.post("/api/seller-batches", dependencies=[Depends(auth)])
-async def upload_seller_batch(source: str=Form(...), file: UploadFile=File(...), s: Session=Depends(db)):
-    source=source.strip()
+def _run_seller_import(job_id: int, source: str, filename: str, raw: bytes):
+    """Parse and insert rows in bounded chunks outside the browser request lifetime."""
+    s = SessionLocal(); batch = None
+    try:
+        logger.info("seller_import_started job_id=%s source=%s filename=%s bytes=%s",job_id,source,filename,len(raw))
+        job = s.get(SellerImportJob, job_id)
+        if not job: return
+        job.status = "processing"; job.updated_at = datetime.now(timezone.utc); s.commit()
+        batch = SellerOfferBatch(source=source, source_filename=filename[:300], row_count=0, status="processing")
+        s.add(batch); s.commit(); s.refresh(batch)
+        chunk=[]; processed=0
+        for row in _iter_seller_export(filename, raw):
+            chunk.append(dict(batch_id=batch.id, **row))
+            if len(chunk) >= 500:
+                s.execute(insert(SellerOffer), chunk)
+                processed += len(chunk); chunk=[]
+                batch.row_count=processed
+                job=s.get(SellerImportJob,job_id); job.processed=processed; job.updated_at=datetime.now(timezone.utc)
+                s.commit()
+                logger.info("seller_import_progress job_id=%s processed=%s",job_id,processed)
+        if chunk:
+            s.execute(insert(SellerOffer), chunk)
+            processed += len(chunk)
+        if processed < 1:
+            raise HTTPException(400, "판매자센터 파일에 가져올 상품 행이 없습니다.")
+        batch.row_count=processed; batch.status="completed"
+        job=s.get(SellerImportJob,job_id); job.processed=processed; job.status="completed"; job.updated_at=datetime.now(timezone.utc)
+        s.commit()
+        logger.info("seller_import_completed job_id=%s rows=%s",job_id,processed)
+    except Exception as exc:
+        s.rollback()
+        job=s.get(SellerImportJob,job_id)
+        if job:
+            job.status="failed"
+            job.error=(str(exc.detail) if isinstance(exc,HTTPException) else str(exc))[:1000]
+            job.updated_at=datetime.now(timezone.utc)
+        if batch:
+            batch=s.get(SellerOfferBatch,batch.id)
+            if batch: batch.status="failed"
+        s.commit()
+        logger.exception("seller_import_failed job_id=%s",job_id)
+    finally:
+        s.close()
+
+@app.post("/api/seller-batches", status_code=202, dependencies=[Depends(auth)])
+async def upload_seller_batch(background_tasks: BackgroundTasks, source: str=Form(...), file: UploadFile=File(...), s: Session=Depends(db)):
+    source=source.strip(); filename=file.filename or "upload"
     if not source or len(source)>100: raise HTTPException(400,"판매처 이름을 입력해 주세요.")
-    rows=_read_seller_export(file.filename or "upload", await file.read())
-    batch=SellerOfferBatch(source=source,source_filename=(file.filename or "upload")[:300],row_count=len(rows)); s.add(batch); s.flush()
-    for start in range(0,len(rows),1000):
-        s.execute(insert(SellerOffer),[dict(batch_id=batch.id,**row) for row in rows[start:start+1000]])
-    s.commit()
-    return {"batch_id":batch.id,"source":source,"row_count":len(rows),"status":"completed"}
+    if not filename.lower().endswith((".csv", ".xlsx", ".xlsm")):
+        raise HTTPException(400,".xlsx 또는 .csv 판매자센터 파일을 선택해 주세요.")
+    raw=await file.read()
+    job=SellerImportJob(source=source,source_filename=filename[:300],status="queued")
+    s.add(job); s.commit(); s.refresh(job)
+    background_tasks.add_task(_run_seller_import,job.id,source,filename,raw)
+    logger.info("seller_upload_accepted job_id=%s source=%s filename=%s bytes=%s",job.id,source,filename,len(raw))
+    return {"job_id":job.id,"source":source,"status":"queued"}
+
+@app.get("/api/seller-batches/status/{job_id}", dependencies=[Depends(auth)])
+def seller_import_status(job_id: int, s: Session=Depends(db)):
+    job=s.get(SellerImportJob,job_id)
+    if not job: raise HTTPException(404,"판매처 가격표 업로드 작업을 찾을 수 없습니다.")
+    return {"job_id":job.id,"source":job.source,"filename":job.source_filename,"status":job.status,
+            "processed":job.processed,"error":job.error}
 
 @app.get("/api/seller-batches", dependencies=[Depends(auth)])
 def list_seller_batches(s: Session=Depends(db)):
-    latest=s.query(func.max(SellerOfferBatch.id).label("id")).group_by(SellerOfferBatch.source).subquery()
+    latest=s.query(func.max(SellerOfferBatch.id).label("id")).filter(SellerOfferBatch.status=="completed").group_by(SellerOfferBatch.source).subquery()
     rows=s.query(SellerOfferBatch).join(latest,SellerOfferBatch.id==latest.c.id).order_by(SellerOfferBatch.source).all()
     return [{"id":b.id,"source":b.source,"source_filename":b.source_filename,"row_count":b.row_count,"imported_at":b.imported_at} for b in rows]
 
@@ -499,7 +688,7 @@ def compare_crawl_batches(previous_id: int, current_id: int, s: Session=Depends(
     if not old or not new or old.id==new.id: raise HTTPException(400,"서로 다른 두 날짜의 배치를 선택해 주세요.")
     a={x.option_id:x for x in s.query(CrawlRow).filter_by(batch_id=old.id).all()}; b={x.option_id:x for x in s.query(CrawlRow).filter_by(batch_id=new.id).all()}
     ids=set(a)&set(b); products={}
-    latest_offer_ids=s.query(func.max(SellerOfferBatch.id).label("id")).group_by(SellerOfferBatch.source).subquery()
+    latest_offer_ids=s.query(func.max(SellerOfferBatch.id).label("id")).filter(SellerOfferBatch.status=="completed").group_by(SellerOfferBatch.source).subquery()
     offer_rows=s.query(SellerOffer,SellerOfferBatch.source).join(SellerOfferBatch,SellerOfferBatch.id==SellerOffer.batch_id).join(latest_offer_ids,SellerOfferBatch.id==latest_offer_ids.c.id).all()
     for p in s.query(Product).filter(Product.option_id.in_(ids)).all(): products.setdefault(p.option_id,[]).append(p)
     out=[]; missing_master=0; price_changed_count=0; inventory_changed_count=0
