@@ -12,6 +12,7 @@ from pydantic_settings import BaseSettings
 from sqlalchemy import create_engine, String, Integer, Float, DateTime, ForeignKey, Text, func, or_, UniqueConstraint, insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker, Session
 from openpyxl import load_workbook
+import xlrd
 
 BASE = Path(__file__).resolve().parent.parent
 
@@ -207,7 +208,7 @@ def migrate_product_columns():
             conn.exec_driver_sql("ALTER TABLE seller_offers ADD COLUMN marketplace_product_id VARCHAR(100)")
 migrate_product_columns()
 
-app = FastAPI(title="Rocket Price Investigation", version="0.9.0")
+app = FastAPI(title="Rocket Price Investigation", version="0.10.0")
 app.mount("/static", StaticFiles(directory=str(BASE / "app" / "static")), name="static")
 
 def db():
@@ -246,7 +247,7 @@ def home(): return (BASE / "app" / "static" / "index.html").read_text(encoding="
 
 @app.get("/api/health")
 def health():
-    return {"status":"ok", "version":"0.9.0", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
+    return {"status":"ok", "version":"0.10.0", "price_collection":"manual_dated_batch_upload", "seller_price_source":"authorized_seller_center_exports"}
 
 @app.get("/api/summary", dependencies=[Depends(auth)])
 def summary(s: Session=Depends(db)):
@@ -404,13 +405,19 @@ def _read_crawl_file(filename: str, raw: bytes):
     if not result: raise HTTPException(400, "가져올 데이터 행이 없습니다.")
     return result
 
-def _iter_seller_export(filename: str, raw: bytes):
+def _iter_seller_export(filename: str, raw: bytes, source: Optional[str] = None):
     """Yield normalized seller rows without materializing the full CSV matrix."""
     wb = None
+    xls_book = False
     csv_stream = None
     if filename.lower().endswith((".xlsx", ".xlsm")):
         wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
         iterator = wb.active.iter_rows(values_only=True)
+    elif filename.lower().endswith(".xls"):
+        wb = xlrd.open_workbook(file_contents=raw, on_demand=True)
+        xls_book = True
+        sheet = wb.sheet_by_index(0)
+        iterator = (sheet.row_values(i) for i in range(sheet.nrows))
     elif filename.lower().endswith(".csv"):
         try:
             content = raw.decode("utf-8-sig")
@@ -419,30 +426,35 @@ def _iter_seller_export(filename: str, raw: bytes):
         csv_stream = io.StringIO(content, newline="")
         iterator = csv.reader(csv_stream)
     else:
-        raise HTTPException(400, ".xlsx 또는 .csv 판매자센터 내보내기 파일을 선택해 주세요.")
+        raise HTTPException(400, ".xlsx, .xls 또는 .csv 판매자센터 내보내기 파일을 선택해 주세요.")
     aliases = {
         "name": {"상품명", "스마트스토어상품명", "판매상품명", "상품명(스마트스토어)"},
-        "price": {"판매가", "판매가격", "상품판매가", "판매가(원)", "판매가격(원)"},
+        "price": {"판매가", "판매가격", "상품판매가", "판매가(원)", "판매가격(원)", "옵션판매가"},
         "discount_price": {"할인가", "할인가격", "할인판매가", "할인 판매가", "할인가(원)"},
         "product_id": {"상품번호", "스마트스토어상품번호", "상품번호(스마트스토어)", "상품번호스마트스토어", "상품ID", "상품ID(스마트스토어)"},
         "seller_code": {"판매자상품코드", "판매자코드", "상품코드", "판매자관리코드"},
         "barcode": {"바코드", "표준바코드", "EAN", "UPC"},
         "url": {"상품URL", "상품주소", "스마트스토어URL", "판매URL", "URL"},
-        "seller": {"판매처", "스토어명", "판매자명", "판매자", "사이트", "마켓", "판매사이트", "채널"},
+        "seller": {"판매처", "스토어명", "샵명", "판매자명", "판매자", "사이트", "마켓", "판매사이트", "채널"},
         "shipping": {"배송비", "배송료", "배송비(원)", "배송료(원)"},
     }
     def normalized(v):
         return re.sub(r"[\s_()（）\-]+", "", str(v or "").strip()).lower()
     normalized_aliases = {key:{normalized(v) for v in values} for key,values in aliases.items()}
+    source_key = normalized(source or "")
+    forced_id_index = 4 if source_key in {normalized("11번가"), normalized("11st")} else (5 if source_key in {normalized("오늘의집"), normalized("ohouse"), normalized("오늘의 집")} else None)
     header_row = None; indexes = None
     prefix = list(islice(iterator, 30))
     for row_no, row in enumerate(prefix):
         names = [normalized(v) for v in row]
         found = {key: next((i for i,v in enumerate(names) if v in vals), None) for key,vals in normalized_aliases.items()}
+        if forced_id_index is not None and len(row) > forced_id_index:
+            found["product_id"] = forced_id_index
         if found["name"] is not None and (found["price"] is not None or found["discount_price"] is not None):
             header_row = row_no; indexes = found; break
     if indexes is None:
-        if wb: wb.close()
+        if wb:
+            wb.release_resources() if xls_book else wb.close()
         if csv_stream: csv_stream.close()
         raise HTTPException(400, "판매자센터 파일에서 상품명과 판매가 열을 찾지 못했습니다. 내보낸 원본 파일을 선택해 주세요.")
     def cell(row, key):
@@ -459,13 +471,14 @@ def _iter_seller_export(filename: str, raw: bytes):
                 name = clean(cell(row,"name"))
                 if not name: continue
                 raw_discount = cell(row,"discount_price")
+                is_ohouse_source = source_key in {normalized("오늘의집"), normalized("ohouse"), normalized("오늘의 집")}
                 price_basis = "할인가"
                 try:
                     discount_value = int(float(str(raw_discount).replace(",","").replace("원","").strip())) if raw_discount not in (None, "") else 0
                 except (TypeError, ValueError):
                     discount_value = 0
                 raw_price = raw_discount if discount_value > 0 else cell(row,"price")
-                if discount_value <= 0: price_basis = "판매가"
+                if discount_value <= 0: price_basis = "옵션판매가" if is_ohouse_source and indexes.get("price") is not None else "판매가"
                 try: price = discount_value if discount_value > 0 else int(float(str(raw_price).replace(",","").replace("원","").strip()))
                 except (TypeError, ValueError):
                     raise HTTPException(400, f"판매가 숫자 형식을 확인해 주세요: {name[:80]}")
@@ -481,23 +494,30 @@ def _iter_seller_export(filename: str, raw: bytes):
                 is_auction="옥션" in site_key or "auction" in site_key
                 is_gmarket="지마켓" in site_key or "g마켓" in site_key or "gmarket" in site_key
                 is_ebay_site=is_auction or is_gmarket
+                is_smartstore=source_key in {normalized("스마트스토어"), normalized("smartstore")}
+                is_other_marketplace=source_key in {normalized("11번가"), normalized("11st"), normalized("오늘의집"), normalized("ohouse"), normalized("오늘의 집")}
                 url=clean(cell(row,"url"))
                 if url and not url.startswith(("https://","http://")): url=None
                 if not url and product_id and is_auction:
                     url=f"https://itempage3.auction.co.kr/DetailView.aspx?ItemNo={urllib.parse.quote(product_id,safe='')}"
                 elif not url and product_id and is_gmarket:
                     url=f"https://item.gmarket.co.kr/Item?goodscode={urllib.parse.quote(product_id,safe='')}"
+                elif not url and product_id and source_key in {normalized("11번가"), normalized("11st")}:
+                    url=f"https://www.11st.co.kr/products/{urllib.parse.quote(product_id,safe='')}"
+                elif not url and product_id and source_key in {normalized("오늘의집"), normalized("ohouse"), normalized("오늘의 집")}:
+                    url=f"https://store.ohou.se/goods/{urllib.parse.quote(product_id,safe='')}"
                 if indexes.get("shipping") is not None and shipping_price>0 and price_basis=="판매가": price_basis="판매가+배송비"
                 key=product_id or code or f"{normalized(name)}|{price}"
                 if key in seen: key=f"{key}|{row_no}"
                 seen.add(key); count += 1
-                yield {"source_product_id":key,"smartstore_product_id":product_id if not is_ebay_site else None,
-                       "marketplace_product_id":product_id if is_ebay_site else None,"seller_code":code,"barcode":barcode,
+                yield {"source_product_id":key,"smartstore_product_id":product_id if is_smartstore else None,
+                       "marketplace_product_id":product_id if (is_ebay_site or is_other_marketplace) else None,"seller_code":code,"barcode":barcode,
                        "product_name":name,"price":price,"shipping_price":shipping_price,"price_basis":price_basis,
                        "seller":site_name,"url":url}
             if not count: raise HTTPException(400, "판매자센터 파일에 가져올 상품 행이 없습니다.")
         finally:
-            if wb: wb.close()
+            if wb:
+                wb.release_resources() if xls_book else wb.close()
             if csv_stream: csv_stream.close()
     return generate()
 
@@ -715,9 +735,14 @@ def _seller_offer_matches(offer_index, product: Optional[Product], crawl_name: s
           "seller":offer.seller or source,"url":candidate_url,"seller_code":offer.seller_code,"barcode":offer.barcode,"match_score":round(score,3),
           "leading_match_count":len(leading_matches),"match_evidence":evidence,"is_same_price":False})
     by_source={}
-    for row in sorted(scored,key=lambda x:(x["match_score"],abs(x["price_delta"])),reverse=True):
+    seen_listings={}
+    for row in sorted(scored,key=lambda x:(-x["match_score"],abs(x["price_delta"]))):
         source_key=(row["source"],row.get("seller") or "")
         by_source.setdefault(source_key,[])
+        listing_key=row.get("url") or re.sub(r"\s+", "", row["product_name"]).lower()
+        source_seen=seen_listings.setdefault(source_key,set())
+        if listing_key in source_seen: continue
+        source_seen.add(listing_key)
         if len(by_source[source_key])<3: by_source[source_key].append(row)
     return [row for source_rows in by_source.values() for row in source_rows]
 
@@ -734,7 +759,7 @@ def _run_seller_import(job_id: int, source: str, filename: str, raw: bytes):
         batch = SellerOfferBatch(source=source, source_filename=filename[:300], row_count=0, status="processing")
         s.add(batch); s.commit(); s.refresh(batch)
         chunk=[]; processed=0
-        for row in _iter_seller_export(filename, raw):
+        for row in _iter_seller_export(filename, raw, source):
             chunk.append(dict(batch_id=batch.id, **row))
             if len(chunk) >= 500:
                 row_count = len(chunk)
@@ -778,8 +803,8 @@ def _run_seller_import(job_id: int, source: str, filename: str, raw: bytes):
 async def upload_seller_batch(background_tasks: BackgroundTasks, source: str=Form(...), file: UploadFile=File(...), s: Session=Depends(db)):
     source=source.strip(); filename=file.filename or "upload"
     if not source or len(source)>100: raise HTTPException(400,"판매처 이름을 입력해 주세요.")
-    if not filename.lower().endswith((".csv", ".xlsx", ".xlsm")):
-        raise HTTPException(400,".xlsx 또는 .csv 판매자센터 파일을 선택해 주세요.")
+    if not filename.lower().endswith((".csv", ".xlsx", ".xlsm", ".xls")):
+        raise HTTPException(400,".xlsx, .xls 또는 .csv 판매자센터 파일을 선택해 주세요.")
     raw=await file.read()
     job=SellerImportJob(source=source,source_filename=filename[:300],status="queued")
     s.add(job); s.commit(); s.refresh(job)
